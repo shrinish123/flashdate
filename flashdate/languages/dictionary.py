@@ -58,15 +58,19 @@ def _known_words_pattern(words: list[str]) -> str:
             if not character:  # the end of a word
                 continue
             variants = case_variants(character)
-            if not seen.isdisjoint(variants) or any(
-                re.fullmatch(re.escape(character), other, _SPLIT_FLAGS)
-                or re.fullmatch(re.escape(other), character, _SPLIT_FLAGS)
-                for other in node
-                if other and other != character
-            ):
+            if not seen.isdisjoint(variants):
                 return alternation
             seen |= variants
             pending.append(child)
+        characters = [character for character in node if character]
+        if len(characters) < 2:
+            continue
+        # Each character is compiled once, not once for every other character
+        # of the node: most of the time of building this pattern went there.
+        for character in characters:
+            matches = re.compile(re.escape(character), _SPLIT_FLAGS).fullmatch
+            if any(matches(other) for other in characters if other != character):
+                return alternation
     return _tree_pattern(tree)
 
 

@@ -4,6 +4,7 @@ import pytest
 import regex as re
 
 from flashdate.conf import settings
+from flashdate.languages import dictionary as dictionary_module
 from flashdate.languages import locale as locale_module
 from flashdate.languages.loader import default_loader
 from flashdate.utils import normalize_unicode
@@ -431,3 +432,40 @@ def test_what_is_remembered_does_not_change_what_a_locale_gives(
         assert len(locale_module._WORDS) <= 1
         assert len(locale_module._SIMPLIFICATIONS) <= 1
     assert outcomes() == expected
+
+
+def test_known_words_pattern_compiles_each_character_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    words = sorted(
+        ["march", "may", "monday", "mon", "sat", "sun", "sunday", "am", "april"],
+        key=len,
+        reverse=True,
+    )
+    asked: list[str] = []
+    compile_ = re.compile
+
+    def spy(pattern: str, *args: Any, **kwargs: Any) -> Any:
+        asked.append(pattern)
+        return compile_(pattern, *args, **kwargs)
+
+    def fail(*args: object, **kwargs: object) -> None:
+        raise AssertionError("one pattern for each pair of characters")
+
+    monkeypatch.setattr(re, "compile", spy)
+    monkeypatch.setattr(re, "fullmatch", fail)
+    pattern = dictionary_module._known_words_pattern(words)
+    # The characters of the nodes with several: m, s, a; a, o; a, u; m, p;
+    # and r, y.
+    assert sorted(asked) == sorted("msaaoaumpry")
+    monkeypatch.undo()
+    assert pattern != "|".join(words)
+    compiled = re.compile(pattern, re.IGNORECASE)
+    for word in words:
+        assert compiled.fullmatch(word.upper())
+    assert not compiled.fullmatch("ma")
+    # Two characters that match each other ignoring case: no prefix tree.
+    for clashing in (["ab", "Ac"], ["sa", "ſb"], ["ka", "\u212ab"]):
+        assert dictionary_module._known_words_pattern(clashing) == "|".join(
+            map(re.escape, clashing)
+        )
