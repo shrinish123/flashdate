@@ -12,6 +12,11 @@ from functools import cache, lru_cache
 import regex as re
 
 _QUANTIFIER = re.compile(r"[?*+]|\{(\d*)(?:,\d*)?\}")
+# Characters that stand for themselves, one after the other. Most of a
+# pattern is made of them, and they are read together.
+_LITERALS = re.compile(r"[^()\[\\?*+{}.|]+")
+_LITERALS_OF_WORDS = re.compile(r"[^()\[\\?*+{}.|^$]+")
+_QUANTIFIER_STARTS = frozenset("?*+{")
 # Escapes that stand for something other than a literal character, none of
 # which can match a letter.
 _LETTERLESS_ESCAPES = frozenset("dsWbBAZzG0123456789")
@@ -204,6 +209,20 @@ def _sequence(pattern: str, pos: int) -> tuple[_Required, _Letters, int]:
     required: list[frozenset[str]] = []
     spelled: _Letters = _NOTHING
     while pos < len(pattern) and pattern[pos] not in "|)":
+        literals = _LITERALS.match(pattern, pos)
+        if literals:
+            end = literals.end()
+            if end < len(pattern) and pattern[end] in _QUANTIFIER_STARTS:
+                end -= 1  # the last one is what is repeated
+            if end > pos:
+                found = [c for c in pattern[pos:end] if c.isalpha()]
+                for character in found:
+                    letter = frozenset(character)
+                    if letter not in required:
+                        required.append(letter)
+                spelled = _union(spelled, frozenset(found))
+                pos = end
+                continue
         item_required, item_spelled, pos = _item(pattern, pos)
         quantifier = _QUANTIFIER.match(pattern, pos)
         if quantifier:
@@ -332,7 +351,8 @@ def possible_words(pattern: str) -> frozenset[str] | None:
         return None
     if end != len(pattern):
         return None
-    return frozenset().union(*map(words, spellings))
+    # The words of all the spellings, which a line break keeps apart.
+    return frozenset(_WORD.findall("\n".join(spellings)))
 
 
 def _spellings_of_alternation(pattern: str, pos: int) -> tuple[_Spellings, int]:
@@ -351,6 +371,16 @@ def _spellings_of_alternation(pattern: str, pos: int) -> tuple[_Spellings, int]:
 def _spellings_of_sequence(pattern: str, pos: int) -> tuple[_Spellings, int]:
     spellings = _EMPTY
     while pos < len(pattern) and pattern[pos] not in "|)":
+        literals = _LITERALS_OF_WORDS.match(pattern, pos)
+        if literals:
+            end = literals.end()
+            if end < len(pattern) and pattern[end] in _QUANTIFIER_STARTS:
+                end -= 1  # the last one is what is repeated
+            if end > pos:
+                text = pattern[pos:end]
+                spellings = frozenset(start + text for start in spellings)
+                pos = end
+                continue
         item, pos = _spellings_of_item(pattern, pos)
         quantifier = _QUANTIFIER.match(pattern, pos)
         if quantifier:

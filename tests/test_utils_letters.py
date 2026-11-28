@@ -207,6 +207,10 @@ def test_words() -> None:
         (r"(\d+)(?:st|nd|rd|th) day", "st nd rd th day"),
         (r"[ae]b", "ab eb"),
         (r"年|月", "年 月"),
+        (r"abc? de", "ab abc de"),
+        (r"ab(?:c|d)ef g", "abcef abdef g"),
+        (r"^noon$|^mid ?night$", "noon mid night midnight"),
+        (r"a]b", "a b"),
     ],
 )
 def test_possible_words(pattern: str, expected: str) -> None:
@@ -230,10 +234,31 @@ def test_possible_words(pattern: str, expected: str) -> None:
         r"[!-~]",
         r"(a",
         r"a)",
+        r"abc*",
+        r"ab{2}",
+        r"ab{x",
+        r"ab}c",
+        r"(?x)a b",
+        r"(?x: a b )",
+        r"a(?#b)c",
     ],
 )
 def test_patterns_that_may_match_any_word(pattern: str) -> None:
     assert possible_words(pattern) is None
+
+
+def test_literals_before_a_quantifier() -> None:
+    # Characters that follow each other are read together, except the one
+    # that a quantifier repeats.
+    assert required_letters(r"abc?") == (
+        frozenset("aA"),
+        frozenset("bB"),
+    )
+    assert required_letters(r"ab+c*") == (frozenset("aA"), frozenset("bB"))
+    assert matched_letters(r"ab+c{0,2}$") == frozenset("abc")
+    assert matched_letters(r"^a\.b]c") == frozenset("abc")
+    assert required_letters(r"x{2}") == (frozenset("xX"),)
+    assert required_letters(r"ab{x") == ()
 
 
 def test_is_single_alternative() -> None:
