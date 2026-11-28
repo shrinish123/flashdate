@@ -3,6 +3,25 @@
 Versions are the version of dateparser that flashdate is built from, followed by
 the number of the flashdate release on top of it.
 
+## 1.5.1.2
+
+Built from the same dateparser commit, `ce8c4390`. Results are unchanged.
+
+- The first calls of a process are faster. The patterns of a language are now
+  compiled when that language first reads a date string, not for every
+  language at once. The first string that no language reads takes about a
+  quarter of the time it took in 1.5.1.1, and about a third of the time it
+  takes in dateparser.
+  See "First calls" in the README.
+- Two first calls are still slower than in dateparser: `search_dates` without
+  `languages` (about 1.3 times as long) and the first English string outside
+  the fast paths (about 1.3 times).
+- Less memory. A process that has read a string that no language reads keeps
+  about 23 MB, where dateparser and 1.5.1.1 keep about 42 MB. When dates in
+  every language go through one process, flashdate keeps about 9 MB more than
+  dateparser, down from 13 MB.
+- `bench/start.py` measures the first calls, and the Benchmark workflow runs it.
+
 ## 1.5.1.1
 
 First release. Built from dateparser at `ce8c4390`: version

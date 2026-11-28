@@ -66,50 +66,76 @@ are also faster: 2 to 5 times for most of them. Among those are two-digit
 years, hyphenated dates like `5-Mar-2024`, dates with a time or a weekday in
 languages other than English, and free-form phrases.
 
+## First calls
+
+What a library does once, such as loading a language and compiling its
+patterns, is paid by the first calls of a process. Milliseconds of the first
+call or calls in a new process, after the import, median of 15 processes, with
+CPython 3.12 on a standard GitHub Actions runner (Ubuntu), from
+[a run of the Benchmark workflow](https://github.com/shrinish123/flashdate/actions/runs/46155251515):
+
+| First in a new process | dateparser | flashdate |
+| --- | ---: | ---: |
+| Only the import | 32.4 | 35.5 |
+| `2024-03-05` | 71.4 | 2.1 |
+| `March 5, 2024` | 73.9 | 2.2 |
+| `le 5 mars 2024` | 112.0 | 2.3 |
+| `3 days ago` | 74.6 | 47.7 |
+| `Miércoles, 15 de Abril de 2020` | 98.8 | 83.8 |
+| `20 septembrie 2020 16:20` | 286.5 | 184.8 |
+| Text that is not a date | 1,014.1 | 312.8 |
+| Strings of web pages, one after the other | 1,151.1 | 551.7 |
+| `Tuesday 5 March 24 at 10:15` | 73.5 | 95.9 |
+| `search_dates` on a sentence, `languages=['en']` | 117.0 | 107.6 |
+| `search_dates` on a sentence | 1,420.5 | 1,896.3 |
+
+Two first calls are slower than in dateparser: an English string outside the
+fast paths, and `search_dates` without `languages`, which makes every language
+build its word-splitting pattern. The calls after them are faster than in
+dateparser. Import takes about 3 ms longer.
+
 ## How much memory
 
 Megabytes, with CPython 3.12 on a standard GitHub Actions runner (Ubuntu), from
-[a run of the same workflow](https://github.com/shrinish123/flashdate/actions/runs/46047441653).
+[the same run](https://github.com/shrinish123/flashdate/actions/runs/46155251515).
 Each case is parsed in a new process. Peak is the most memory the process held
-at any moment; Python alone peaks at 16.7. Kept is the memory of the Python
+at any moment; Python alone peaks at 16.5. Kept is the memory of the Python
 objects alive after the last string, which is what the library holds on to.
 
 | Parsed in a new process | Peak, dateparser | Peak, flashdate | Kept, dateparser | Kept, flashdate |
 | --- | ---: | ---: | ---: | ---: |
-| Only the import | 28.5 | 27.3 | 5.5 | 5.8 |
-| One ISO date | 32.8 | 30.0 | 8.0 | 6.0 |
-| 10,000 ISO and numeric dates | 33.6 | 34.1 | 8.1 | 8.7 |
-| 10,000 dates with English month names | 33.5 | 34.4 | 8.1 | 8.7 |
-| 10,000 dates in French, Spanish and Russian | 35.7 | 32.7 | 9.8 | 6.0 |
-| 10,000 relative dates | 33.5 | 32.7 | 8.0 | 7.2 |
-| 1,000 texts that are not dates | 67.2 | 66.8 | 41.4 | 41.2 |
-| 10,000 strings of every kind above | 68.9 | 68.4 | 42.4 | 41.9 |
-| 50,000 strings of every kind above | 72.1 | 71.2 | 42.4 | 41.9 |
-| 10,000 dates in the 205 languages | 81.7 | 96.0 | 54.6 | 67.6 |
+| Only the import | 28.2 | 27.3 | 5.5 | 5.8 |
+| One ISO date | 32.7 | 29.8 | 8.0 | 6.1 |
+| 10,000 ISO and numeric dates | 33.5 | 34.6 | 8.1 | 8.7 |
+| 10,000 dates with English month names | 33.5 | 34.6 | 8.1 | 8.7 |
+| 10,000 dates in French, Spanish and Russian | 35.6 | 32.6 | 9.8 | 6.1 |
+| 10,000 relative dates | 33.3 | 32.6 | 8.0 | 7.2 |
+| 1,000 texts that are not dates | 66.8 | 44.5 | 41.4 | 21.5 |
+| 10,000 strings of every kind above | 68.8 | 47.0 | 42.4 | 23.0 |
+| 50,000 strings of every kind above | 71.9 | 50.1 | 42.4 | 23.0 |
+| 10,000 dates in the 205 languages | 81.5 | 93.1 | 54.6 | 64.0 |
 
-In every case but the last, flashdate uses the memory of dateparser to within
-1 MB, or less, and neither library grows with the number of strings. The jump
-to about 40 MB kept is dateparser's own: a string that no language reads makes
-both libraries load every language.
+Neither library grows with the number of strings. A string that no language
+reads makes both libraries load every language: dateparser then keeps about
+42 MB and flashdate about 23 MB, because flashdate compiles the patterns of a
+language only when that language reads a string.
 
 The last case is where flashdate costs memory. When dates in every language go
-through one process, flashdate keeps 13 MB more than dateparser, about a
-quarter more. It is a fixed amount, which does not grow with the number of
-strings. On 20,000 real article dates in many languages, measured on a laptop,
-the difference was 13.5 MB, and this is where it sits:
+through one process, every language compiles its patterns, and flashdate keeps
+about 9 MB more than dateparser. It is a fixed amount, which does not grow with
+the number of strings. These are the structures that make the strings outside
+the fast paths 2 to 5 times faster, measured on a laptop:
 
 | What flashdate holds that dateparser does not | About |
 | --- | ---: |
-| One compiled pattern per language, used to skip a language by its words | 5.5 MB |
 | Results of analysing each pattern (which letters and words it needs) | 3.2 MB |
 | Memos of recently seen words, formats and time zones | 2.5 MB |
 | Word-splitting patterns in their faster form, and smaller tables | 2 MB |
+| The words of each language, used to skip a language by its words | 1.8 MB |
 
-These are the structures that make the strings outside the fast paths 2 to 5
-times faster. The fast paths themselves cost almost no memory. Reducing this
-difference is planned for the next release.
+The fast paths themselves cost almost no memory.
 
-To measure speed and memory on your machine, see [bench/](bench/README.md).
+To measure speed, first calls and memory on your machine, see [bench/](bench/README.md).
 
 ## How it is the same
 
@@ -140,7 +166,7 @@ speed-ups: a subclass of `DateDataParser`, and a parser with `RELATIVE_BASE`,
 
 ## Relation to dateparser
 
-flashdate 1.5.1.1 is built from dateparser at commit `ce8c4390`: version
+flashdate 1.5.1.2 is built from dateparser at commit `ce8c4390`: version
 1.5.1 and the fixes merged after it. The first commit of this
 repository is the library and tests of that commit with the package renamed, so
 the history after it is exactly what flashdate changes.
