@@ -520,19 +520,23 @@ class Dictionary:
                 self._construct_split_relative_regex()
             return self._split_relative_regex_cache[self._cache_key][self.info["name"]]
 
-    def _construct_split_relative_regex(self) -> None:
+    def _split_relative_pattern(self) -> str:
+        """Return the text of the pattern that splits relative strings off. It
+        tells which words and letters the pattern can match without the
+        pattern being compiled."""
         known_relative_strings_group = "|".join(
             self._get_sorted_relative_strings_from_cache()
         )
         if self._no_word_spacing:
-            regex = rf"(?!(?<=\d)\d)({known_relative_strings_group})"
-        else:
-            regex = (
-                f"(?<=(?:\\A|\\W|_))({known_relative_strings_group})(?=(?:\\Z|\\W|_))"
-            )
+            return rf"(?!(?<=\d)\d)({known_relative_strings_group})"
+        return f"(?<=(?:\\A|\\W|_))({known_relative_strings_group})(?=(?:\\Z|\\W|_))"
+
+    def _construct_split_relative_regex(self) -> None:
         self._add_to_cache(
             cache=self._split_relative_regex_cache,
-            value=re.compile(regex, re.UNICODE | re.IGNORECASE),
+            value=re.compile(
+                self._split_relative_pattern(), re.UNICODE | re.IGNORECASE
+            ),
         )
 
     def _get_match_relative_regex_cache(self) -> re.Pattern[str]:
@@ -545,14 +549,19 @@ class Dictionary:
                 self._construct_match_relative_regex()
             return self._match_relative_regex_cache[self._cache_key][self.info["name"]]
 
-    def _construct_match_relative_regex(self) -> None:
+    def _match_relative_pattern(self) -> str:
+        """Return the text of the pattern that matches a relative string."""
         known_relative_strings_group = "|".join(
             self._get_sorted_relative_strings_from_cache()
         )
-        regex = f"^({known_relative_strings_group})$"
+        return f"^({known_relative_strings_group})$"
+
+    def _construct_match_relative_regex(self) -> None:
         self._add_to_cache(
             cache=self._match_relative_regex_cache,
-            value=re.compile(regex, re.UNICODE | re.IGNORECASE),
+            value=re.compile(
+                self._match_relative_pattern(), re.UNICODE | re.IGNORECASE
+            ),
         )
 
 

@@ -1,15 +1,22 @@
+import sys
+from copy import deepcopy
 from typing import Any
 
 import pytest
 import regex as re
 
 from flashdate.conf import settings
+from flashdate.data import languages_info
 from flashdate.languages import dictionary as dictionary_module
 from flashdate.languages import locale as locale_module
 from flashdate.languages.loader import default_loader
+from flashdate.languages.locale import Locale, _Vocabulary
+from flashdate.timezone_parser import _prefix_tree_pattern
 from flashdate.utils import normalize_unicode
 from flashdate.utils.letters import (
+    ascii_letters_matched,
     case_variants,
+    has_known_case,
     is_letter_free,
     is_single_alternative,
     letter_key,
@@ -247,6 +254,15 @@ def test_patterns_that_may_match_any_word(pattern: str) -> None:
     assert possible_words(pattern) is None
 
 
+@pytest.mark.parametrize("pattern", [r"(?x)a b", r"(?x: a b )", r"(?ix)a", r"(?s-x:a)"])
+def test_patterns_with_flags_of_their_own_are_not_read(pattern: str) -> None:
+    # Reading a pattern as text does not see its flags, so the ones that
+    # could set the flag to ignore whitespace must be the ones not read.
+    assert possible_words(pattern) is None
+    assert matched_letters(pattern) is None
+    assert required_letters(pattern) == ()
+
+
 def test_literals_before_a_quantifier() -> None:
     # Characters that follow each other are read together, except the one
     # that a quantifier repeats.
@@ -457,6 +473,374 @@ def test_what_is_remembered_does_not_change_what_a_locale_gives(
         assert len(locale_module._WORDS) <= 1
         assert len(locale_module._SIMPLIFICATIONS) <= 1
     assert outcomes() == expected
+
+
+def test_ascii_letters_matched() -> None:
+    assert ascii_letters_matched("a") == {"a"}
+    assert ascii_letters_matched("A") == {"a"}
+    assert ascii_letters_matched("\u212a") == {"k"}  # the Kelvin sign
+    assert ascii_letters_matched("ſ") == {"s"}
+    assert ascii_letters_matched("ı") == {"i"}
+    assert ascii_letters_matched("ß") == {"s"}
+    assert ascii_letters_matched("ﬁ") == {"f", "i"}
+    assert ascii_letters_matched("é") == frozenset()
+    assert ascii_letters_matched("я") == frozenset()
+    assert ascii_letters_matched("5") == frozenset()
+
+
+def test_has_known_case() -> None:
+    assert has_known_case("a")
+    assert has_known_case("é")
+    assert has_known_case("\u0301")
+    assert has_known_case("年")
+    # No version of Unicode gives these a meaning.
+    assert not has_known_case("\uffff")
+    assert not has_known_case("\U0010ffff")
+    assert not has_known_case("\ud800")
+
+
+def test_characters_that_match_ignoring_case_have_variants_in_common() -> None:
+    # The word check of a locale goes by this for the characters that Python
+    # knows: here, for every character whose case Python can change, as a
+    # pattern, against every letter.
+    changing = [
+        character
+        for character in map(chr, range(sys.maxunicode + 1))
+        if not character.upper() == character.lower() == character.casefold()
+    ]
+    letters = "".join(c for c in map(chr, range(sys.maxunicode + 1)) if c.isalpha())
+    pairs = 0
+    for character in changing:
+        pattern = re.compile(
+            re.escape(character), re.IGNORECASE | re.UNICODE | re.VERSION0
+        )
+        for matched in pattern.findall(letters):
+            if matched != character:
+                pairs += 1
+                assert case_variants(matched) & case_variants(character)
+                if matched.isascii() and matched.islower():
+                    assert matched in ascii_letters_matched(character)
+    assert pairs > 2000
+
+
+_VOCABULARY_LANGUAGES = ["en", "fr", "de", "es", "tr", "az", "el", "bg", "uk", "hi"]
+_VOCABULARY_LANGUAGES += ["mr", "ar", "fa", "sr", "th", "ka", "hy", "ksh", "lt", "vi"]
+_ODD_WORDS = [
+    "",
+    " ",
+    "a",
+    "I",
+    "ı",
+    "İ",
+    "ſ",
+    "\u212a",
+    "ß",
+    "ẞ",
+    "ss",
+    "ς",
+    "σ",
+    "Σ",
+    "ﬁ",
+    "ǅ",
+    "\u0345",
+    "µ",
+    "st",
+    "ST",
+    "sT",
+    "ſt",
+    "TH",
+    "5th",
+    "a1",
+    "a_b",
+    "a b",
+    "a\nb",
+    "年",
+    "é",
+    "É",
+    "e\u0301",
+    "\uffff",
+    "\U00010d50",
+    "\U00010d70",
+    "x" * 70,
+    "MARCH",
+    "March",
+    "dayſ",
+    "wee\u212a",
+    "MÄRZ",
+    "strasse",
+    "STRASSE",
+    "ЯНВАРЯ",
+    "ΜΑΐΟΣ",
+    "EKİM",
+    "EKIM",
+    "KASIM",
+    "kasim",
+    "yil",
+    "dis",
+    "k",
+    "i",
+    "sas",
+    "σας",
+    "fin",
+]
+_ODD_SKIP_TOKENS = ["İ", "ſt", "Ⅳ", "ß", "\u212a", "ǆ", "STRASSE", "ΣΑΣ", "É"]
+
+
+def _spellings(language: str, skip_tokens: list[str] | None = None) -> set[str]:
+    locale = default_loader.get_locale(language)
+    used = settings
+    if skip_tokens is not None:
+        used = settings.replace(SKIP_TOKENS=skip_tokens)
+    generated = locale._generate_vocabulary(used, locale._get_dictionary(used))
+    assert generated is not None
+    return generated[0]
+
+
+def _changed(word: str) -> set[str]:
+    changed = {
+        word,
+        word.upper(),
+        word.title(),
+        word.casefold(),
+        word.swapcase(),
+        word[1:],
+        word[:-1],
+        word + "s",
+        "x" + word,
+        word + word,
+    }
+    for old, new in [
+        ("s", "ſ"),
+        ("k", "\u212a"),
+        ("i", "ı"),
+        ("i", "İ"),
+        ("ı", "i"),
+        ("ss", "ß"),
+        ("ß", "ss"),
+        ("σ", "ς"),
+        ("ς", "σ"),
+        ("fi", "ﬁ"),
+        ("e", "é"),
+        ("é", "e"),
+        ("\u0301", ""),
+        ("ي", "ی"),
+    ]:
+        if old in word:
+            changed.add(word.replace(old, new))
+            changed.add(word.replace(old, new).upper())
+    return changed
+
+
+@pytest.mark.parametrize("language", _VOCABULARY_LANGUAGES)
+@pytest.mark.parametrize(
+    "skip_tokens", [None, _ODD_SKIP_TOKENS, [*_ODD_SKIP_TOKENS, "ﬁn"]]
+)
+def test_vocabulary_answers_as_the_pattern_of_its_words(
+    language: str, skip_tokens: list[str] | None
+) -> None:
+    spellings = _spellings(language, skip_tokens)
+    vocabulary = _Vocabulary(spellings)
+    assert vocabulary._plain
+    assert vocabulary._fullmatch is None
+    pattern = re.compile(
+        _prefix_tree_pattern(sorted(spellings)), re.IGNORECASE | re.UNICODE
+    )
+    asked = set(_ODD_WORDS)
+    for word in spellings:
+        asked |= _changed(word)
+    for other in _VOCABULARY_LANGUAGES:
+        asked |= _spellings(other)
+    without_pattern = 0
+    for word in sorted(asked):
+        # As if no word had needed the pattern yet.
+        vocabulary._fullmatch = None
+        matched = vocabulary.match(word)
+        assert matched is None or matched, word
+        assert (matched is None) == (pattern.fullmatch(word) is None), word
+        without_pattern += vocabulary._fullmatch is None
+    if skip_tokens is None:
+        assert without_pattern > len(asked) // 2
+
+
+@pytest.mark.parametrize(
+    ("language", "foreign", "native"),
+    [
+        ("en", ["hello", "janvier", "kasım", "diß", "января", "dayſя", "ok"], "dayſ"),
+        ("fr", ["march", "miércoles", "fevrie", "styczeń", "μαΐου"], "FEVRIER"),
+        ("bg", ["march", "січня", "яnуари", "мaрт"], "ЯНУАРИ"),
+        ("hi", ["march", "जानेवारी", "জানুয়ারী"], None),
+        ("de", ["dezembre", "marzo", "strase"], "MARZ"),
+    ],
+)
+def test_vocabulary_seldom_needs_its_pattern(
+    language: str, foreign: list[str], native: str | None
+) -> None:
+    vocabulary = _Vocabulary(_spellings(language))
+    for word in foreign:
+        assert vocabulary.match(word) is None, word
+    for word in vocabulary._words:
+        assert vocabulary.match(word)
+    # None of these words took compiling the pattern of all the words.
+    assert vocabulary._fullmatch is None
+    if native is not None:
+        # Written in another case, a word is told by the pattern.
+        assert vocabulary.match(native)
+        assert vocabulary._fullmatch is not None
+
+
+def test_words_that_match_words_in_lowercase_ascii_letters() -> None:
+    assert _Vocabulary({"march", "été", "мая"})._folded == frozenset()
+    vocabulary = _Vocabulary({"march", "May", "yıl", "\u212am", "diß", "été"})
+    assert vocabulary._folded == frozenset({"may", "yil", "km", "dis"})
+    assert vocabulary.match("may")
+    assert vocabulary.match("km")
+    assert vocabulary.match("yil") is None
+    assert vocabulary.match("mai") is None
+    # A letter with several ASCII letters among its case variants.
+    assert _Vocabulary({"march", "ﬁn"})._folded is None
+
+
+def test_vocabulary_asks_its_pattern_about_what_python_does_not_know(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A character that a later version of Unicode may give a case.
+    vocabulary = _Vocabulary({"march", "x\uffffy"})
+    assert not vocabulary._plain
+    assert vocabulary._fullmatch is not None
+    assert vocabulary.match("MARCH")
+    assert vocabulary.match("mars") is None
+
+    # With the other version of the regex module, a letter matches several.
+    assert _Vocabulary({"straße"}).match("STRASSE") is None
+    monkeypatch.setattr(re, "DEFAULT_VERSION", re.VERSION1)
+    vocabulary = _Vocabulary({"straße"})
+    assert not vocabulary._plain
+    assert vocabulary.match("STRASSE")
+    monkeypatch.setattr(re, "DEFAULT_VERSION", re.VERSION0)
+    assert vocabulary.match("strasse")
+
+    # The version is the one in use when the words were given.
+    vocabulary = _Vocabulary({"straße"})
+    monkeypatch.setattr(re, "DEFAULT_VERSION", re.VERSION1)
+    assert vocabulary.match("STRASSE") is None
+    assert vocabulary.match("ſtraße")
+    assert vocabulary.match("STRASSE") is None
+
+
+def test_statuses_of_few_letters_are_remembered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(locale_module, "_MAX_STATUSES", 4)
+    vocabulary = _Vocabulary(_spellings("bg"))
+    for code in range(0x0561, 0x0580):  # Armenian
+        assert vocabulary.match(f"{chr(code)}я") is None
+        assert len(vocabulary._statuses) <= 4
+    assert vocabulary._fullmatch is None
+
+
+def _unused_locale(language: str) -> Locale:
+    """A locale that no test has used, under a name that no pattern is kept
+    for."""
+    module = default_loader._loaded_languages.get(language)
+    if module is None:
+        default_loader.get_locale(language)
+        module = default_loader._loaded_languages[language]
+    info = deepcopy(module)
+    info["name"] = f"{language}-unused-{id(info)}"
+    return Locale(language, info)
+
+
+@pytest.mark.parametrize("normalize", [True, False])
+@pytest.mark.parametrize(
+    ("language", "foreign", "native"),
+    [
+        ("en", "hello world, nothing here", "5 march 2020"),
+        ("fr", "5 march 2020", "5 février 2020"),
+        ("bg", "5 березня 2020", "5 март 2020"),
+        ("tr", "5 ocak'ta", "5 ocak 2020"),
+    ],
+)
+def test_locale_that_turns_a_date_string_down_compiles_no_pattern(
+    monkeypatch: pytest.MonkeyPatch,
+    language: str,
+    foreign: str,
+    native: str,
+    normalize: bool,
+) -> None:
+    locale = _unused_locale(language)
+    used = settings.replace(NORMALIZE=normalize)
+    compiled: list[str] = []
+    compile_ = re.compile
+
+    def spy(pattern: str, *args: Any, **kwargs: Any) -> Any:
+        compiled.append(pattern)
+        return compile_(pattern, *args, **kwargs)
+
+    monkeypatch.setattr(re, "compile", spy)
+    for _ in range(2):
+        assert not locale.is_applicable(foreign, settings=used)
+    assert compiled == []
+    assert locale.is_applicable(native, settings=used)
+    assert compiled
+
+
+@pytest.mark.parametrize("language", ["en", "fr", "ru", "ja", "ar", "fi", "hi", "sr"])
+@pytest.mark.parametrize("normalize", [True, False])
+def test_patterns_are_read_in_the_text_that_is_compiled(
+    language: str, normalize: bool
+) -> None:
+    locale = _unused_locale(language)
+    used = settings.replace(NORMALIZE=normalize)
+    dictionary = locale._get_dictionary(used)
+    texts = locale._get_simplification_patterns(used)
+    compiled = locale._get_simplifications(used)
+    assert [replacement for _, replacement in texts] == [
+        replacement
+        for simplification in compiled
+        for replacement in simplification.values()
+    ]
+    pairs = list(
+        zip(
+            [text for text, _ in texts],
+            [pattern for simplification in compiled for pattern in simplification],
+            strict=True,
+        )
+    )
+    pairs.append(
+        (
+            dictionary._split_relative_pattern(),
+            dictionary._get_split_relative_regex_cache(),
+        )
+    )
+    pairs.append(
+        (
+            dictionary._match_relative_pattern(),
+            dictionary._get_match_relative_regex_cache(),
+        )
+    )
+    for text, pattern in pairs:
+        assert pattern.pattern == text
+        assert not pattern.flags & re.VERBOSE
+
+
+def test_every_language_is_read_without_compiling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail(*args: object, **kwargs: object) -> None:
+        raise AssertionError("no pattern should be compiled")
+
+    with monkeypatch.context() as context:
+        context.setattr(re, "compile", fail)
+        vocabularies = 0
+        for language in languages_info.language_order:
+            locale = _unused_locale(language)
+            dictionary = locale._get_dictionary(settings)
+            generated = locale._generate_vocabulary(settings, dictionary)
+            locale._generate_alphabet(settings, dictionary)
+            if generated is not None:
+                vocabularies += 1
+                assert _Vocabulary(generated[0])._fullmatch is None
+    assert vocabularies > 190
 
 
 def test_known_words_pattern_compiles_each_character_once(

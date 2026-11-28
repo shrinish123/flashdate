@@ -7,6 +7,7 @@ with those patterns, and a locale cannot read a date string with a letter
 that none of its words and patterns have.
 """
 
+import unicodedata
 from functools import cache, lru_cache
 
 import regex as re
@@ -34,6 +35,8 @@ _Reading = tuple[_Required, _Letters]
 _NOTHING: frozenset[str] = frozenset()
 _MAX_REQUIRED = 12
 _ASCII_NON_LETTERS = {code: None for code in range(128) if not chr(code).isalpha()}
+# Not assigned, and surrogates.
+_UNKNOWN = ("Cn", "Cs")
 
 
 def _union(letters: _Letters, more: _Letters) -> _Letters:
@@ -89,6 +92,25 @@ def case_variants(character: str) -> frozenset[str]:
                     variants.add(variant)
                     pending.append(variant)
     return frozenset(variants)
+
+
+@lru_cache(maxsize=4096)
+def ascii_letters_matched(character: str) -> frozenset[str]:
+    """Return the lowercase ASCII letters that *character* can match ignoring
+    case: those among its case variants, since two letters that match each
+    other ignoring case have variants in common."""
+    return frozenset(
+        variant.lower()
+        for variant in case_variants(character)
+        if variant.isascii() and variant.isalpha()
+    )
+
+
+def has_known_case(character: str) -> bool:
+    """Return whether Python knows *character*, and so what its case variants
+    are. A character that a later version of Unicode added is one that only
+    a pattern can tell what it matches ignoring case."""
+    return character.isascii() or unicodedata.category(character) not in _UNKNOWN
 
 
 def letter_key(text: str) -> frozenset[str]:

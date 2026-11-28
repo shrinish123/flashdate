@@ -17,7 +17,9 @@ from flashdate.timezone_parser import (
 )
 from flashdate.utils import combine_dicts, normalize_unicode
 from flashdate.utils.letters import (
+    ascii_letters_matched,
     case_variants,
+    has_known_case,
     is_letter_free,
     is_single_alternative,
     letter_key,
@@ -119,6 +121,131 @@ def _remember_word(word: str, bit: int) -> None:
     _WORDS[word] = known | bit
 
 
+class _Vocabulary:
+    """The words that the tokens valid for a locale can have.
+
+    :meth:`match` tells whether a word matches one of them ignoring case, as
+    the pattern of all of them does. Most locales do not have the words of a
+    given date string, and most of the time that shows without the pattern,
+    which is only compiled for a word that needs it."""
+
+    __slots__ = ("_folded", "_fullmatch", "_letters", "_plain", "_statuses", "_words")
+
+    def __init__(self, spellings: Iterable[str]) -> None:
+        self._words = frozenset(spellings)
+        self._letters = frozenset().union(*self._words)
+        # Whether a letter of a word can match a letter of these words, by
+        # the letter of the word: no letter, only itself, or another letter.
+        self._statuses: dict[str, int] = {}
+        self._fullmatch: Any = None
+        # What the words that are not written in lowercase ASCII letters turn
+        # into to match a word that is, or None if that cannot be told.
+        self._folded: frozenset[str] | None = None
+        # Whether a letter of the pattern matches one letter of a word, the
+        # default of the regex module, and Python knows the case variants of
+        # all the letters. Otherwise only the pattern can tell.
+        self._plain = re.DEFAULT_VERSION == re.VERSION0 and all(
+            map(has_known_case, self._letters)
+        )
+        if self._plain:
+            self._folded = self._fold()
+        else:
+            self._compile()
+
+    def _fold(self) -> frozenset[str] | None:
+        if not any(
+            ascii_letters_matched(letter) for letter in self._letters - _LOWERCASE_ASCII
+        ):
+            return frozenset()
+        folded = set()
+        for word in self._words:
+            if word.isascii() and word.isalpha() and word.islower():
+                continue
+            matched = list(map(ascii_letters_matched, word))
+            if not all(matched):
+                continue
+            if any(len(letters) > 1 for letters in matched):
+                return None
+            folded.add("".join(map("".join, matched)))
+        return frozenset(folded)
+
+    def _compile(self) -> None:
+        # With the version that was the default when the words were given.
+        flags = _WORD_FLAGS if self._plain else re.IGNORECASE | re.UNICODE
+        self._fullmatch = re.compile(
+            _prefix_tree_pattern(sorted(self._words)), flags
+        ).fullmatch
+
+    def match(self, word: str) -> object:
+        """Return a true value if *word* matches one of the words ignoring
+        case, and ``None`` otherwise, as ``fullmatch`` of their pattern."""
+        if word in self._words:
+            return True
+        if self._fullmatch is None:
+            if word.isascii():
+                folded = self._folded
+                if (
+                    folded is not None
+                    and word not in folded
+                    and word.isalpha()
+                    and word.islower()
+                ):
+                    # A word in lowercase ASCII letters only matches a word
+                    # written with the same letters, which it is not, or one
+                    # that turns into it.
+                    return None
+            else:
+                statuses = self._statuses
+                only_itself = True
+                for letter in word:
+                    status = statuses.get(letter)
+                    if status is None:
+                        status = self._status(letter)
+                    if status != _ONLY_ITSELF:
+                        if status == _NO_LETTER:
+                            return None
+                        only_itself = False
+                if only_itself:
+                    # Letters that only match themselves only make up the
+                    # word itself, which is not one of the words.
+                    return None
+            self._compile()
+        return self._fullmatch(word)
+
+    def _status(self, letter: str) -> int:
+        status = _ANOTHER_LETTER  # also for a character that Python does not know
+        if has_known_case(letter):
+            # Two characters that match each other ignoring case have case
+            # variants in common, and those that have are few enough to ask
+            # a pattern of one character about each.
+            variants = case_variants(letter)
+            matched = [
+                other
+                for other in self._letters
+                if other == letter
+                or (
+                    not variants.isdisjoint(case_variants(other))
+                    and re.fullmatch(re.escape(other), letter, _WORD_FLAGS)
+                )
+            ]
+            if not matched:
+                status = _NO_LETTER
+            elif matched == [letter]:
+                status = _ONLY_ITSELF
+        statuses = self._statuses
+        if len(statuses) >= _MAX_STATUSES:
+            statuses.clear()
+        statuses[letter] = status
+        return status
+
+
+_LOWERCASE_ASCII = frozenset("abcdefghijklmnopqrstuvwxyz")
+_NO_LETTER, _ONLY_ITSELF, _ANOTHER_LETTER = 0, 1, 2
+_WORD_FLAGS = re.IGNORECASE | re.UNICODE | re.VERSION0
+# The letters of the date strings that a locale is asked about are those of
+# a few scripts.
+_MAX_STATUSES = 256
+
 # What the vocabularies of all locales give for the words of the last date
 # strings: a number for each word, with one bit for each vocabulary that
 # matches it and another for each that does not. Most locales do not have a
@@ -152,14 +279,12 @@ def _next_number(numbers: "count[int]") -> int:
         return next(numbers)
 
 
-def _compile_simplification(pattern: str, no_word_spacing: bool) -> re.Pattern[str]:
+def _simplification_pattern(pattern: str, no_word_spacing: bool) -> str:
     if no_word_spacing:
         # Without word boundaries, a match could still start within a number,
         # and trying one from every digit of a long number takes quadratic time.
-        pattern = rf"(?!(?<=\d)\d){pattern}"
-    else:
-        pattern = rf"(?<=\A|\W|_){pattern}(?=\Z|\W|_)"
-    return re.compile(pattern, flags=re.I | re.U)
+        return rf"(?!(?<=\d)\d){pattern}"
+    return rf"(?<=\A|\W|_){pattern}(?=\Z|\W|_)"
 
 
 # Punctuation a word can be written next to without ceasing to be that word:
@@ -221,6 +346,8 @@ class Locale:
     _normalized_dictionary: NormalizedDictionary | None = None
     _simplifications: list[dict[re.Pattern[str], str]] | None = None
     _normalized_simplifications: list[dict[re.Pattern[str], str]] | None = None
+    _simplification_patterns: list[tuple[str, str]] | None = None
+    _normalized_simplification_patterns: list[tuple[str, str]] | None = None
     _splitters: dict[str, set[str]] | None = None
     _wordchars: set[str] | None = None
     _relative_translations: dict[re.Pattern[str], str] | None = None
@@ -640,12 +767,9 @@ class Locale:
         generated = self._generate_vocabulary(settings, dictionary)
         if generated is not None:
             spellings, unbound = generated
-            pattern = re.compile(
-                _prefix_tree_pattern(sorted(spellings)), re.IGNORECASE | re.UNICODE
-            )
             number = _next_number(_vocabulary_numbers)
             native = 1 << 2 * number if number < _MAX_VOCABULARIES else 0
-            vocabulary = (pattern.fullmatch, native, native << 1, unbound)
+            vocabulary = (_Vocabulary(spellings).match, native, native << 1, unbound)
         if len(self._vocabularies) >= 8:
             self._vocabularies.clear()
         self._vocabularies[key] = vocabulary
@@ -683,33 +807,35 @@ class Locale:
         if not all(isinstance(key, str) and key for key in keys):
             return None
         spellings = {"st", "nd", "rd", "th"}.union(*map(words, keys))
+        # The patterns are read as text, so that they are only compiled by
+        # the locales that go on to split the date string.
         patterns = [
-            dictionary._get_split_relative_regex_cache(),
-            dictionary._get_match_relative_regex_cache(),
+            dictionary._split_relative_pattern(),
+            dictionary._match_relative_pattern(),
         ]
         unbound: set[str] = set()
-        for simplification in self._get_simplifications(settings=settings):
-            for pattern, replacement in simplification.items():
-                if "\n" in replacement:
+        simplifications = self._get_simplification_patterns(settings)
+        for pattern, replacement in simplifications:
+            if "\n" in replacement:
+                return None
+            if not is_single_alternative(pattern):
+                # A simplification with alternatives, e.g. "devet|deviti",
+                # is not held to whole words: it also matches within
+                # "xdeviti". That takes one of the letters that it has.
+                spelled = matched_letters(pattern)
+                if spelled is None or not required_letters(pattern):
                     return None
-                if not is_single_alternative(pattern.pattern):
-                    # A simplification with alternatives, e.g. "devet|deviti",
-                    # is not held to whole words: it also matches within
-                    # "xdeviti". That takes one of the letters that it has.
-                    spelled = matched_letters(pattern.pattern)
-                    if spelled is None or not required_letters(pattern.pattern):
-                        return None
-                    unbound.update(*map(case_variants, spelled))
-                patterns.append(pattern)
+                unbound.update(*map(case_variants, spelled))
+            patterns.append(pattern)
         for pattern in patterns:
-            possible = possible_words(pattern.pattern)
-            if possible is None or pattern.flags & re.VERBOSE:
+            # A pattern that sets flags within itself, e.g. the flag to ignore
+            # its whitespace, is not one that can be read.
+            possible = possible_words(pattern)
+            if possible is None:
                 return None
             spellings |= possible
         if unbound and any(
-            not unbound.isdisjoint(replacement)
-            for simplification in self._get_simplifications(settings=settings)
-            for replacement in simplification.values()
+            not unbound.isdisjoint(replacement) for _, replacement in simplifications
         ):
             # What a simplification puts in may have those letters as well.
             return None
@@ -761,17 +887,18 @@ class Locale:
             return None
         spelled = set("stndrh").union(*words)
         patterns = [
-            dictionary._get_split_relative_regex_cache(),
-            dictionary._get_match_relative_regex_cache(),
+            dictionary._split_relative_pattern(),
+            dictionary._match_relative_pattern(),
         ]
-        for simplification in self._get_simplifications(settings=settings):
-            for pattern, replacement in simplification.items():
-                if "\n" in replacement:
-                    return None
-                patterns.append(pattern)
+        for pattern, replacement in self._get_simplification_patterns(settings):
+            if "\n" in replacement:
+                return None
+            patterns.append(pattern)
         for pattern in patterns:
-            matched = matched_letters(pattern.pattern)
-            if matched is None or pattern.flags & re.VERBOSE:
+            # As for the vocabulary, a pattern with flags of its own is not
+            # one that can be read.
+            matched = matched_letters(pattern)
+            if matched is None:
                 return None
             spelled |= matched
         return frozenset().union(*map(case_variants, spelled))
@@ -1458,35 +1585,54 @@ class Locale:
     def _get_simplifications(
         self, settings: "Settings | None" = None
     ) -> list[dict[re.Pattern[str], str]]:
-        no_word_spacing = _parse_bool(self.info.get("no_word_spacing", False))
         assert settings is not None
         with self._lock:
+            patterns = self._get_simplification_patterns(settings)
             if settings.NORMALIZE:
                 if self._normalized_simplifications is None:
-                    normalized_simplifications = []
-                    simplifications = self._generate_simplifications(normalize=True)
-                    for simplification in simplifications:
-                        pattern, replacement = next(iter(simplification.items()))
-                        compiled_pattern = _compile_simplification(
-                            pattern, no_word_spacing
-                        )
-                        normalized_simplifications.append(
-                            {compiled_pattern: replacement}
-                        )
                     # Assign only once fully built so other threads never observe
                     # a partially-populated list.
-                    self._normalized_simplifications = normalized_simplifications
+                    self._normalized_simplifications = [
+                        {re.compile(pattern, flags=re.I | re.U): replacement}
+                        for pattern, replacement in patterns
+                    ]
                 return self._normalized_simplifications
 
             if self._simplifications is None:
-                simplifications_built = []
-                simplifications = self._generate_simplifications(normalize=False)
-                for simplification in simplifications:
-                    pattern, replacement = next(iter(simplification.items()))
-                    compiled_pattern = _compile_simplification(pattern, no_word_spacing)
-                    simplifications_built.append({compiled_pattern: replacement})
-                self._simplifications = simplifications_built
+                self._simplifications = [
+                    {re.compile(pattern, flags=re.I | re.U): replacement}
+                    for pattern, replacement in patterns
+                ]
             return self._simplifications
+
+    def _get_simplification_patterns(
+        self, settings: "Settings"
+    ) -> list[tuple[str, str]]:
+        """Return the text of the pattern of each simplification and what it
+        puts in. The patterns are only compiled to simplify a date string:
+        the words and the letters that they can match are read in their text,
+        and most locales turn a date string down by those."""
+        no_word_spacing = _parse_bool(self.info.get("no_word_spacing", False))
+        with self._lock:
+            if settings.NORMALIZE:
+                if self._normalized_simplification_patterns is None:
+                    self._normalized_simplification_patterns = [
+                        (_simplification_pattern(pattern, no_word_spacing), replacement)
+                        for simplification in self._generate_simplifications(
+                            normalize=True
+                        )
+                        for pattern, replacement in [next(iter(simplification.items()))]
+                    ]
+                return self._normalized_simplification_patterns
+            if self._simplification_patterns is None:
+                self._simplification_patterns = [
+                    (_simplification_pattern(pattern, no_word_spacing), replacement)
+                    for simplification in self._generate_simplifications(
+                        normalize=False
+                    )
+                    for pattern, replacement in [next(iter(simplification.items()))]
+                ]
+            return self._simplification_patterns
 
     def _generate_simplifications(
         self, normalize: bool = False
