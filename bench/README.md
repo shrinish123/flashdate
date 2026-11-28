@@ -35,3 +35,19 @@ string has been parsed, which is what the library holds on to. The last case
 parses dates with the month names of every language, so that every language
 gets loaded: that is where flashdate holds more than dateparser. The Benchmark
 workflow runs it too.
+
+## First calls
+
+`start.py` measures what the first calls of a process cost, which `bench.py`
+leaves out: loading a language and compiling its patterns happens once.
+
+```
+python bench/start.py
+```
+
+Each sample is a new process that imports one library and makes the calls of
+one case, and the libraries take turns. It prints the median of 15 samples in
+milliseconds, with the fastest and the slowest. `--tree LABEL=DIRECTORY` adds
+the flashdate package found in a directory, e.g. an earlier release, and
+`--strings FILE` gives the strings of the last case, which parses strings of
+several languages one after the other with one parser.
